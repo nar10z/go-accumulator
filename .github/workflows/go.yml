@@ -26,7 +26,10 @@ jobs:
           go-version-file: 'go.mod'
 
       - name: Build
-        run: go build -v ./...
+        run: |
+          go build -v ./...
+          go build -o /dev/null ./_examples/example.go
+          (cd _benchmark && go test -c -o /dev/null .)
 
       - name: Test
         run: go test -v ./...

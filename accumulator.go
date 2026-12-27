@@ -14,13 +14,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/bytedance/gopkg/lang/syncx"
 )
 
 const (
 	defaultFlushSize     = 1000
-	defaultFlushInterval = time.Millisecond * 250
+	defaultFlushInterval = 250 * time.Millisecond
 )
 
 // New creates a new Accumulator.
@@ -28,14 +26,14 @@ const (
 //   - flushSize: maximum batch size (0 = 1000).
 //   - flushInterval: interval between flushes (0 = 250ms).
 //   - flushTimeout: timeout for executing flushFunc (0 = flushInterval).
-//   - flushFunc: batch processing function. Cannot be nil.
+//   - flushFunc: batch processing function (nil = no-op).
 func New[T any](
 	flushSize uint,
 	flushInterval time.Duration,
 	flushTimeout time.Duration,
 	flushFunc FlushExec[T],
 ) *Accumulator[T] {
-	if flushSize <= 0 {
+	if flushSize == 0 {
 		flushSize = defaultFlushSize
 	}
 
@@ -54,22 +52,8 @@ func New[T any](
 	a := &Accumulator[T]{
 		flushFunc:    flushFunc,
 		flushTimeout: flushTimeout,
-
-		chEvents: make(chan eventExtended[T], flushSize),
-		batchEvents: syncx.Pool{
-			New: func() any {
-				return make([]eventExtended[T], 0, flushSize)
-			},
-			NoGC: true,
-		},
-		batchOrigEvents: syncx.Pool{
-			New: func() any {
-				return make([]T, 0, flushSize)
-			},
-			NoGC: true,
-		},
-
-		chDone: make(chan struct{}),
+		chEvents:     make(chan eventExtended[T], flushSize),
+		chDone:       make(chan struct{}),
 	}
 
 	go a.startFlusher(flushInterval, int(flushSize))
@@ -78,9 +62,6 @@ func New[T any](
 }
 
 type Accumulator[T any] struct {
-	batchEvents     syncx.Pool
-	batchOrigEvents syncx.Pool
-
 	flushFunc    FlushExec[T]
 	flushTimeout time.Duration
 
@@ -102,7 +83,11 @@ func (a *Accumulator[T]) AddAsync(ctx context.Context, event T) (err error) {
 		return fmt.Errorf("AddAsync, check on write: %w", ctxErr)
 	}
 
+	locked := false
 	defer func() {
+		if locked {
+			a.chMu.RUnlock()
+		}
 		// recover from panic caused by writing to a closed channel
 		if r := recover(); r != nil {
 			err = fmt.Errorf("AddAsync, recover: %v", r)
@@ -110,12 +95,21 @@ func (a *Accumulator[T]) AddAsync(ctx context.Context, event T) (err error) {
 	}()
 
 	a.chMu.RLock()
-	defer a.chMu.RUnlock()
+	locked = true
+	if a.isClose.Load() {
+		locked = false
+		a.chMu.RUnlock()
+		return ErrSendToClose
+	}
 
 	select {
 	case <-ctx.Done():
+		locked = false
+		a.chMu.RUnlock()
 		return fmt.Errorf("AddAsync, check on write: %w", ctx.Err())
 	case a.chEvents <- eventExtended[T]{e: event}:
+		locked = false
+		a.chMu.RUnlock()
 		return nil
 	}
 }
@@ -128,16 +122,20 @@ func (a *Accumulator[T]) AddSync(ctx context.Context, event T) (err error) {
 		return fmt.Errorf("AddSync, check before: %w", ctxErr)
 	}
 
+	if a.isClose.Load() {
+		return ErrSendToClose
+	}
+
 	e := eventExtended[T]{
 		fallback: make(chan error, 1),
 		e:        event,
 	}
 
-	if a.isClose.Load() {
-		return ErrSendToClose
-	}
-
+	locked := false
 	defer func() {
+		if locked {
+			a.chMu.RUnlock()
+		}
 		// recover from panic caused by writing to a closed channel
 		if r := recover(); r != nil {
 			err = fmt.Errorf("AddSync, recover: %v", r)
@@ -145,17 +143,23 @@ func (a *Accumulator[T]) AddSync(ctx context.Context, event T) (err error) {
 	}()
 
 	a.chMu.RLock()
+	locked = true
+	if a.isClose.Load() {
+		locked = false
+		a.chMu.RUnlock()
+		return ErrSendToClose
+	}
 
-	// check context with write to channel
 	select {
 	case <-ctx.Done():
+		locked = false
 		a.chMu.RUnlock()
 		return fmt.Errorf("AddSync, check on write: %w", ctx.Err())
 	case a.chEvents <- e:
+		locked = false
 		a.chMu.RUnlock()
 	}
 
-	// check context with wait event result
 	select {
 	case err = <-e.fallback:
 		if err != nil {
@@ -168,16 +172,15 @@ func (a *Accumulator[T]) AddSync(ctx context.Context, event T) (err error) {
 	}
 }
 
-// Stop properly terminates the battery's operation.
+// Stop gracefully terminates the accumulator.
 // It blocks until the remaining events have been processed.
 func (a *Accumulator[T]) Stop() {
-	if !a.isClose.CompareAndSwap(false, true) {
-		return
+	if a.isClose.CompareAndSwap(false, true) {
+		a.chMu.Lock()
+		close(a.chEvents)
+		a.chMu.Unlock()
 	}
 
-	a.chMu.Lock()
-	close(a.chEvents)
-	a.chMu.Unlock()
 	<-a.chDone
 }
 
@@ -188,51 +191,54 @@ func (a *Accumulator[T]) IsClosed() bool {
 
 func (a *Accumulator[T]) startFlusher(interval time.Duration, size int) {
 	ticker := time.NewTicker(interval)
-	batch, _ := a.batchEvents.Get().([]eventExtended[T])
+	defer ticker.Stop()
+
+	batch := make([]eventExtended[T], 0, size)
+	var origEvents []T
+
 	flush := func() {
-		a.flush(batch)
-		a.batchEvents.Put(batch[:0])
-		batch, _ = a.batchEvents.Get().([]eventExtended[T])
+		if len(batch) == 0 {
+			return
+		}
+
+		if origEvents == nil {
+			origEvents = make([]T, 0, size)
+		}
+
+		a.flush(batch, origEvents)
+		clear(batch)
+		batch = batch[:0]
 	}
 
-loop:
 	for {
 		select {
 		case e, ok := <-a.chEvents:
 			if !ok {
-				break loop
+				flush()
+				close(a.chDone)
+				return
 			}
 
 			batch = append(batch, e)
-			if len(batch) < size {
-				continue
+			if len(batch) >= size {
+				flush()
 			}
-
-			flush()
 		case <-ticker.C:
 			flush()
 		}
 	}
-
-	ticker.Stop()
-	flush()
-	a.chDone <- struct{}{}
 }
 
-func (a *Accumulator[T]) flush(events []eventExtended[T]) {
-	if len(events) == 0 {
-		return
-	}
-
+func (a *Accumulator[T]) flush(events []eventExtended[T], origEvents []T) {
 	ctx, cancel := context.WithTimeout(context.Background(), a.flushTimeout)
 	defer cancel()
 
-	originalEvents, _ := a.batchOrigEvents.Get().([]T)
 	for i := range events {
-		originalEvents = append(originalEvents, events[i].e)
+		origEvents = append(origEvents, events[i].e)
 	}
 
-	err := a.flushFunc(ctx, originalEvents)
+	err := a.flushFunc(ctx, origEvents)
+	clear(origEvents)
 	for i := range events {
 		if events[i].fallback == nil {
 			continue
@@ -243,6 +249,4 @@ func (a *Accumulator[T]) flush(events []eventExtended[T]) {
 		default:
 		}
 	}
-
-	a.batchOrigEvents.Put(originalEvents[:0])
 }

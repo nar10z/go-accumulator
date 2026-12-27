@@ -9,7 +9,7 @@ Solution for accumulation of events and their subsequent processing.
 <img alt="Logo" height="450" src="./image.png" title="Logo"/>
 
 ```
-go get github.com/nar10z/go-accumulator
+go get github.com/nar10z/go-accumulator/v2
 ```
 
 ## What for?
@@ -40,7 +40,7 @@ import (
 	"sync"
 	"time"
 
-	goaccum "github.com/nar10z/go-accumulator"
+	goaccum "github.com/nar10z/go-accumulator/v2"
 )
 
 func main() {
@@ -62,30 +62,22 @@ func main() {
 	})
 
 	var wg sync.WaitGroup
-	wg.Add(countSync + countAsync)
 
-	go func() {
-		for i := 0; i < countAsync; i++ {
-			err := accumulator.AddAsync(ctx, fmt.Sprintf("async #%d", i))
-			if err != nil {
+	wg.Go(func() {
+		for i := range countAsync {
+			if err := accumulator.AddAsync(ctx, fmt.Sprintf("async #%d", i)); err != nil {
 				fmt.Printf("failed add event: %v\n", err)
 			}
-			wg.Done()
 		}
-	}()
+	})
 
-	go func() {
-		for i := 0; i < countSync; i++ {
-			i := i
-			go func() {
-				err := accumulator.AddSync(ctx, fmt.Sprintf("sync #%d", i))
-				if err != nil {
-					fmt.Printf("failed add event: %v\n", err)
-				}
-				wg.Done()
-			}()
-		}
-	}()
+	for i := range countSync {
+		wg.Go(func() {
+			if err := accumulator.AddSync(ctx, fmt.Sprintf("sync #%d", i)); err != nil {
+				fmt.Printf("failed add event: %v\n", err)
+			}
+		})
+	}
 
 	wg.Wait()
 

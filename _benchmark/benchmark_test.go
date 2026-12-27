@@ -2,13 +2,13 @@ package accumulator_example
 
 import (
 	"context"
-	"math/rand"
+	"math/rand/v2"
 	"sync"
 	"testing"
 	"time"
 
 	acc "github.com/lrweck/accumulator"
-	goaccum "github.com/nar10z/go-accumulator"
+	goaccum "github.com/nar10z/go-accumulator/v2"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -26,7 +26,7 @@ type Data struct {
 
 func newData(i int) Data {
 	return Data{
-		b: rand.Intn(1) == 0,
+		b: rand.IntN(1) == 0,
 		i: i,
 		f: float32(i) * 1.07,
 	}
@@ -46,7 +46,7 @@ func Benchmark_accum(b *testing.B) {
 			return nil
 		})
 
-		for i := 0; i < b.N; i++ {
+		for i := range b.N {
 			_ = accumulator.AddAsync(ctx, newData(i))
 		}
 
@@ -66,7 +66,7 @@ func Benchmark_accum(b *testing.B) {
 		batch := acc.New(inputChan, flushSize, flushInterval)
 
 		go func() {
-			for i := 0; i < b.N; i++ {
+			for i := range b.N {
 				inputChan <- newData(i)
 			}
 			close(inputChan)
@@ -94,7 +94,7 @@ func Benchmark_accum(b *testing.B) {
 			return nil
 		})
 
-		for i := 0; i < b.N; i++ {
+		for i := range b.N {
 			errGr.Go(func() error {
 				return accumulator.AddSync(ctx, newData(i))
 			})
@@ -110,7 +110,7 @@ func Benchmark_accum(b *testing.B) {
 
 	b.Run("go-accumulator", func(b *testing.B) {
 		summary := 0
-		n1 := rand.Intn(b.N)
+		n1 := rand.IntN(b.N)
 		n2 := b.N - n1
 		errGr := errgroup.Group{}
 		wg := sync.WaitGroup{}

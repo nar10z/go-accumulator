@@ -213,7 +213,7 @@ func Test_Accumulator_BigSize(t *testing.T) {
 }
 
 func Test_Accumulator_ContextDeadlineAsync(t *testing.T) {
-	ctxIn, cancelIn := context.WithTimeout(t.Context(), time.Nanosecond)
+	ctxIn, cancelIn := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancelIn()
 
 	var (
@@ -227,7 +227,7 @@ func Test_Accumulator_ContextDeadlineAsync(t *testing.T) {
 	})
 	require.NotNil(t, coll)
 
-	time.Sleep(time.Second)
+	<-ctxIn.Done()
 
 	for i := range countAsyncEvent {
 		require.Error(t, coll.AddAsync(ctxIn, i))
@@ -238,7 +238,7 @@ func Test_Accumulator_ContextDeadlineAsync(t *testing.T) {
 }
 
 func Test_Accumulator_ContextDeadlineSync(t *testing.T) {
-	ctxIn, cancelIn := context.WithTimeout(t.Context(), time.Nanosecond)
+	ctxIn, cancelIn := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancelIn()
 
 	var (
@@ -252,7 +252,7 @@ func Test_Accumulator_ContextDeadlineSync(t *testing.T) {
 	})
 	require.NotNil(t, coll)
 
-	time.Sleep(time.Second)
+	<-ctxIn.Done()
 
 	var errGr errgroup.Group
 	errGr.SetLimit(50)
@@ -600,4 +600,47 @@ func Test_New_DefaultsFlushTimeoutWhenNonPositive(t *testing.T) {
 	defer coll.Stop()
 
 	require.Equal(t, interval, coll.flushTimeout)
+}
+
+func Test_ConcurrentStop_WaitsForFlushCompletion(t *testing.T) {
+	t.Parallel()
+
+	flushStarted := make(chan struct{})
+	releaseFlush := make(chan struct{})
+	var flushed atomic.Bool
+
+	coll := New[int](10, time.Hour, time.Second, func(_ context.Context, _ []int) error {
+		close(flushStarted)
+		<-releaseFlush
+		flushed.Store(true)
+		return nil
+	})
+
+	require.NoError(t, coll.AddAsync(t.Context(), 1))
+
+	stop1Done := make(chan struct{})
+	go func() {
+		coll.Stop()
+		close(stop1Done)
+	}()
+
+	<-flushStarted
+
+	stop2Done := make(chan struct{})
+	go func() {
+		coll.Stop()
+		close(stop2Done)
+	}()
+
+	select {
+	case <-stop2Done:
+		t.Fatal("second Stop() returned before flush finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseFlush)
+
+	<-stop1Done
+	<-stop2Done
+	require.True(t, flushed.Load())
 }
